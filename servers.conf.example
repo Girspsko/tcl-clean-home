@@ -1,0 +1,3 @@
+# One server per line: Name|http://ip:8799/stats   (copy this file to servers.conf)
+Home server|http://192.168.1.10:8799/stats
+Raspberry Pi|http://192.168.1.11:8799/stats

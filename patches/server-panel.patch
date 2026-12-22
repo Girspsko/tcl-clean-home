@@ -1,0 +1,367 @@
+diff --git a/launcher/app/src/main/AndroidManifest.xml b/launcher/app/src/main/AndroidManifest.xml
+index 0e7f1e2..91337ac 100644
+--- a/launcher/app/src/main/AndroidManifest.xml
++++ b/launcher/app/src/main/AndroidManifest.xml
+@@ -78,7 +78,10 @@
+          -PlauncherProcessName=:home at build time to run the launcher in a private process whose
+          name contains a colon: Xiaomi MFTP0 (Android 9) PowerManagerService's STR handler skips
+          processes with a colon in canBeKilledBySTR, so the launcher survives standby (#1434). -->
++    <uses-permission android:name="android.permission.INTERNET" />
++
+     <application
++        android:networkSecurityConfig="@xml/server_network"
+         android:label="@string/app_name"
+         android:icon="@mipmap/ic_launcher"
+         android:banner="@drawable/banner"
+diff --git a/launcher/app/src/main/java/com/gathin/tvhome/MainActivity.java b/launcher/app/src/main/java/com/gathin/tvhome/MainActivity.java
+index 6737016..bdaa9b6 100644
+--- a/launcher/app/src/main/java/com/gathin/tvhome/MainActivity.java
++++ b/launcher/app/src/main/java/com/gathin/tvhome/MainActivity.java
+@@ -334,6 +334,7 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
+      * Between onResume and onPause: Home is in front. The idle clock only runs then; a key's ACTION_UP can still
+      * reach Home after onPause, when that key opened another app, and must not start the clock over the app.
+      */
++    private ServerPanel serverPanel;
+     private boolean resumed;
+     /** Some Home between onResume and onPause, for HomeKeyService's second look after a stock_home_redirect. */
+     static volatile boolean inFront;
+@@ -591,6 +592,7 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
+         stats = findViewById(R.id.stats);
+         raceCalendar = cfg.raceCalendar;
+         racePanel = findViewById(R.id.racePanel);
++        serverPanel = findViewById(R.id.serverPanel);
+         raceKicker = findViewById(R.id.raceKicker);
+         raceHeadline = findViewById(R.id.raceHeadline);
+         raceSessions = findViewById(R.id.raceSessions);
+@@ -809,6 +811,17 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
+             });
+         }
+ 
++        if (serverPanel != null) {
++            grid.addOnScrollListener(new RecyclerView.OnScrollListener() {
++                @Override
++                public void onScrolled(@NonNull RecyclerView rv, int dx, int dy) {
++                    int shift = rv.canScrollVertically(-1) ? rv.computeVerticalScrollOffset() : 0;
++                    serverPanel.setTranslationY(-shift);
++                    serverPanel.setAlpha(Math.max(0f, 1f - shift / (24 * getResources().getDisplayMetrics().density)));
++                }
++            });
++        }
++
+         // Liquid feel: soft springs on the highlight's position.
+         springX = new SpringAnimation(glass, new FloatPropertyCompat<View>("glassContentX") {
+             @Override
+@@ -1111,6 +1124,7 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
+     @Override
+     protected void onStart() {
+         super.onStart();
++        if (serverPanel != null) serverPanel.start();
+         stopped = false;
+         started = true;
+         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+@@ -1373,6 +1387,7 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
+     @Override
+     protected void onStop() {
+         super.onStop();
++        if (serverPanel != null) serverPanel.stop();
+         started = false;
+         unregisterReceiver(timeReceiver);
+         clockRefresh.stop();
+diff --git a/launcher/app/src/main/java/com/gathin/tvhome/ServerPanel.java b/launcher/app/src/main/java/com/gathin/tvhome/ServerPanel.java
+new file mode 100644
+index 0000000..2efe1ab
+--- /dev/null
++++ b/launcher/app/src/main/java/com/gathin/tvhome/ServerPanel.java
+@@ -0,0 +1,185 @@
++package com.gathin.tvhome;
++
++import android.content.Context;
++import android.graphics.Canvas;
++import android.graphics.Paint;
++import android.graphics.Typeface;
++import android.os.Handler;
++import android.os.Looper;
++import android.util.AttributeSet;
++import android.util.Log;
++import android.view.View;
++
++import org.json.JSONArray;
++import org.json.JSONObject;
++
++import java.io.ByteArrayOutputStream;
++import java.io.IOException;
++import java.io.InputStream;
++import java.net.HttpURLConnection;
++import java.net.URL;
++import java.util.ArrayList;
++import java.util.List;
++import java.util.Locale;
++
++/** One small line per server, live from its own stats service. Polls only between start() and stop(). */
++public class ServerPanel extends View {
++    /** Name and address of each server, from server_panel in config.xml ("Name|http://ip:8799/stats"). */
++    private final String[][] servers;
++    private static final long EVERY_MS = 3000;
++    private static final int WHITE = 0xFFFFFFFF, DIM = 0x99FFFFFF, GREEN = 0xFF4CD07D, AMBER = 0xFFFFB340, RED = 0xFFFF5A52;
++    /** Where each column starts, in dp: name, CPU, temperature, memory, then the disks. */
++    private static final int[] COLUMNS = {14, 124, 204, 292, 424, 564, 704};
++    private static final int ROW_DP = 24;
++
++    private static final class Cell {
++        final String label, value;
++        final int color;
++        Cell(String label, String value, int color) { this.label = label; this.value = value; this.color = color; }
++    }
++
++    private final Handler main = new Handler(Looper.getMainLooper());
++    private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
++    private final Typeface medium = Typeface.create("sans-serif-medium", Typeface.NORMAL);
++    private final Typeface regular = Typeface.create("sans-serif", Typeface.NORMAL);
++    /** Per server: null before the first answer, empty when offline. */
++    private final List<List<Cell>> rows = new ArrayList<>();
++    private final List<Thread> workers = new ArrayList<>();
++
++    public ServerPanel(Context c, AttributeSet a) {
++        super(c, a);
++        String[] lines = getResources().getStringArray(R.array.server_panel);
++        servers = new String[lines.length][];
++        for (int i = 0; i < lines.length; i++) {
++            servers[i] = lines[i].split("\\|", 2);
++            rows.add(null);
++        }
++    }
++
++    void start() {
++        stop();
++        for (int i = 0; i < servers.length; i++) {
++            final int n = i;
++            Thread t = new Thread(() -> poll(n), "server-panel-" + n);
++            t.setDaemon(true);
++            workers.add(t);
++            t.start();
++        }
++    }
++
++    void stop() {
++        for (Thread t : workers) t.interrupt();
++        workers.clear();
++    }
++
++    private void poll(int n) {
++        int failures = 0;
++        while (!Thread.currentThread().isInterrupted()) {
++            try {
++                List<Cell> cells = read(get(servers[n][1]));
++                failures = 0;
++                show(n, cells);
++            } catch (Exception e) {
++                if (Thread.currentThread().isInterrupted()) return;
++                // Two misses in a row, so that one lost packet does not flash "offline".
++                if (++failures == 2) {
++                    Log.w("ServerPanel", servers[n][0] + " offline: " + e);
++                    show(n, new ArrayList<>());
++                }
++            }
++            try {
++                Thread.sleep(EVERY_MS);
++            } catch (InterruptedException e) {
++                return;
++            }
++        }
++    }
++
++    private void show(int n, List<Cell> cells) {
++        main.post(() -> { rows.set(n, cells); invalidate(); });
++    }
++
++    private static int level(double used, double amber, double red) {
++        return used >= red ? RED : used >= amber ? AMBER : WHITE;
++    }
++
++    private static String size(double bytes) {
++        double gb = bytes / (1 << 30);
++        return gb < 10 ? String.format(Locale.US, "%.1f GB", gb) : String.format(Locale.US, "%.0f GB", gb);
++    }
++
++    private static List<Cell> read(JSONObject j) throws Exception {
++        List<Cell> cells = new ArrayList<>();
++        double cpu = j.getDouble("cpu");
++        cells.add(new Cell("CPU", String.format(Locale.US, "%.0f%%", cpu), level(cpu, 70, 90)));
++        double temp = j.optDouble("temp", -1);
++        cells.add(new Cell("TEMP", temp < 0 ? "–" : String.format(Locale.US, "%.0f°", temp), level(temp, 70, 80)));
++        double free = j.getDouble("memFree");
++        cells.add(new Cell("RAM", size(free) + " free", level(100 * (1 - free / j.getDouble("memTotal")), 80, 92)));
++        JSONArray disks = j.getJSONArray("disks");
++        for (int i = 0; i < disks.length() && cells.size() < COLUMNS.length - 1; i++) {
++            JSONObject d = disks.getJSONObject(i);
++            String name = d.getString("name").toUpperCase(Locale.US);
++            if (d.optBoolean("missing")) {
++                cells.add(new Cell(name, "offline", RED));
++            } else {
++                double f = d.getDouble("free");
++                cells.add(new Cell(name, size(f) + " free", level(100 * (1 - f / d.getDouble("total")), 85, 95)));
++            }
++        }
++        return cells;
++    }
++
++    private static JSONObject get(String url) throws Exception {
++        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
++        c.setConnectTimeout(2000);
++        c.setReadTimeout(3000);
++        c.setUseCaches(false);
++        try (InputStream in = c.getInputStream()) {
++            ByteArrayOutputStream out = new ByteArrayOutputStream();
++            byte[] b = new byte[4096];
++            for (int n; (n = in.read(b)) > 0; ) {
++                out.write(b, 0, n);
++                if (out.size() > 65536) throw new IOException("answer too big");
++            }
++            return new JSONObject(out.toString("UTF-8"));
++        } finally {
++            c.disconnect();
++        }
++    }
++
++    @Override
++    protected void onMeasure(int w, int h) {
++        float dp = getResources().getDisplayMetrics().density;
++        setMeasuredDimension(MeasureSpec.getSize(w), (int) (servers.length * ROW_DP * dp));
++    }
++
++    @Override
++    protected void onDraw(Canvas c) {
++        float dp = getResources().getDisplayMetrics().density;
++        for (int i = 0; i < servers.length; i++) {
++            float y = (i * ROW_DP + 16) * dp;
++            List<Cell> cells = rows.get(i);
++            boolean offline = cells != null && cells.isEmpty();
++            paint.setColor(cells == null ? DIM : offline ? RED : GREEN);
++            c.drawCircle(3 * dp, y - 4.5f * dp, 3 * dp, paint);
++            text(c, servers[i][0], COLUMNS[0] * dp, y, medium, 13 * dp, offline ? DIM : WHITE);
++            if (offline) text(c, "offline", COLUMNS[1] * dp, y, regular, 13 * dp, RED);
++            if (cells == null) continue;
++            for (int k = 0; k < cells.size(); k++) {
++                Cell cell = cells.get(k);
++                float x = COLUMNS[k + 1] * dp;
++                x += text(c, cell.label, x, y, medium, 10 * dp, DIM) + 6 * dp;
++                text(c, cell.value, x, y, regular, 13 * dp, cell.color);
++            }
++        }
++    }
++
++    private float text(Canvas c, String s, float x, float y, Typeface face, float size, int color) {
++        paint.setTypeface(face);
++        paint.setTextSize(size);
++        paint.setColor(color);
++        c.drawText(s, x, y, paint);
++        return paint.measureText(s);
++    }
++}
+diff --git a/launcher/app/src/main/res/layout/activity_main.xml b/launcher/app/src/main/res/layout/activity_main.xml
+index e47bf4b..8ea1b8d 100644
+--- a/launcher/app/src/main/res/layout/activity_main.xml
++++ b/launcher/app/src/main/res/layout/activity_main.xml
+@@ -123,6 +123,15 @@
+             android:visibility="gone" />
+     </LinearLayout>
+ 
++    <com.gathin.tvhome.ServerPanel
++        android:id="@+id/serverPanel"
++        android:layout_width="match_parent"
++        android:layout_height="wrap_content"
++        android:layout_marginStart="60dp"
++        android:layout_marginEnd="60dp"
++        android:layout_marginTop="122dp"
++        android:focusable="false" />
++
+     <!-- Cinematic top shelf: darkens the edge behind the shelf and the lower half, so the text and the
+          dock stay readable over the artwork. -->
+     <View
+diff --git a/launcher/app/src/main/res/values/config.xml b/launcher/app/src/main/res/values/config.xml
+index 1ee0961..d185bb5 100644
+--- a/launcher/app/src/main/res/values/config.xml
++++ b/launcher/app/src/main/res/values/config.xml
+@@ -19,9 +19,10 @@
+     <!-- Apps pinned to the dock row at the bottom, in this order. Missing apps are skipped. -->
+     <string-array name="dock_apps">
+         <item>com.netflix.ninja</item>
+-        <item>com.amazon.amazonvideo.livingroom</item>
+         <item>com.google.android.youtube.tv</item>
+-        <item>in.startv.hotstar</item>
++        <item>org.jellyfin.androidtv</item>
++        <item>com.amazon.amazonvideo.livingroom</item>
++        <item>com.disney.disneyplus</item>
+     </string-array>
+     <!-- With fewer dock_apps than columns (or a dock app that is not installed), the free dock slots take
+          the first grid apps, so the dock never shows a gap. false leaves them empty (#162); a theme can
+@@ -30,12 +31,14 @@
+ 
+     <!-- Apps never shown as tiles (e.g. the Live TV app, which the Inputs menu already covers). -->
+     <string-array name="hidden_apps">
+-        <item>com.mediatek.wwtv.tvcenter</item>
+-        <item>com.mitv.gallery</item>
++        <item>com.tcl.tv</item>
++        <item>com.tcl.suspension</item>
++        <item>com.tcl.t_solo</item>
++        <item>com.tcl.smartalexa</item>
+     </string-array>
+ 
+     <!-- The TV's Live TV / tuner app, offered at the end of the Inputs menu. Leave empty to omit. -->
+-    <string name="live_tv_package" translatable="false">com.mediatek.wwtv.tvcenter</string>
++    <string name="live_tv_package" translatable="false">com.tcl.tv</string>
+ 
+     <!-- Open the Live TV app above the first time Home comes up after the TV is switched on, for sets that are
+          mostly used for broadcast TV. Once per boot: Home after that stays Home. Can also be set with
+@@ -150,7 +153,7 @@
+          once, a press or hold within those 4 s repeats as usual, and the remote buttons below work again once the
+          pause ends. With gamepad_passthrough on too, filtering stays off while a gamepad is connected. A theme can
+          set it ("volume_pauses_filter"). -->
+-    <bool name="volume_pauses_filter">false</bool>
++    <bool name="volume_pauses_filter">true</bool>
+ 
+     <!-- true: Channel Up/Down do nothing while Home is in front. Unhandled, they open the TV's Live TV app (Sony
+          BRAVIA, Android 9: com.sony.dtv.tvx), which is a stray press on a set nobody watches broadcast on. Inside any
+@@ -267,7 +270,7 @@
+          com.xgimi.xrmservice does, on every one of its remote keys, power included (docs/TROUBLESHOOTING.md).
+          Whenever that launcher's home screen comes up anyway, HomeKeyService (HOME_KEY_SERVICE=1) sends the TV
+          straight back here. A theme's config.json can set it too. Leave empty to omit. -->
+-    <string name="stock_home_redirect" translatable="false"></string>
++    <string name="stock_home_redirect" translatable="false">com.google.android.apps.tv.launcherx</string>
+ 
+     <!-- For TVs whose firmware opens the Live TV app (live_tv_package) by itself at every power-on, with no setting
+          to change it (Changhong / Homwee boards start com.mediatek.wwtv.tvcenter from its own boot receiver, which
+@@ -442,11 +445,11 @@
+ 
+     <!-- The focused dock app's name in large type above the dock. false keeps only the glow, which leaves room
+          for bigger tiles when rows_below_dock is 2 or 3. -->
+-    <bool name="dock_title">true</bool>
++    <bool name="dock_title">false</bool>
+ 
+     <!-- Tiles per row in the grid; the dock always has this many slots. Tiles are 180dp wide at 4 columns and
+          shrink to fit from 5 up (about 144dp at 5, 117dp at 6 on a 1080p TV). -->
+-    <integer name="columns">4</integer>
++    <integer name="columns">5</integer>
+ 
+     <!-- Basic motion is on; advanced effects are opt-in in the launcher's own Settings screen. -->
+     <bool name="animations">true</bool>
+@@ -589,4 +592,8 @@
+     <!-- Tiles drawn from the app's icon and name instead of its banner (for banners that crop badly). -->
+     <string-array name="icon_tiles" translatable="false">
+     </string-array>
++
++    <!-- Server panel under the clock: one "Name|http://ip:8799/stats" per server. Empty hides it. -->
++    <string-array name="server_panel" translatable="false">
++    </string-array>
+ </resources>
+diff --git a/launcher/app/src/main/res/xml/server_network.xml b/launcher/app/src/main/res/xml/server_network.xml
+new file mode 100644
+index 0000000..fcee722
+--- /dev/null
++++ b/launcher/app/src/main/res/xml/server_network.xml
+@@ -0,0 +1,5 @@
++<?xml version="1.0" encoding="utf-8"?>
++<!-- The stats services answer at http://<ip> on the home network, so plain HTTP is allowed. -->
++<network-security-config>
++    <base-config cleartextTrafficPermitted="true" />
++</network-security-config>

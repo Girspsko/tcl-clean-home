@@ -1,0 +1,21 @@
+# Ads, store demo and telemetry on a TCL Google TV (G08_4K_US, Android 14, UTT2.250416.001 AU16).
+# Everything is disabled, never uninstalled. Put # before anything you want to keep.
+# Kept on purpose: com.google.android.apps.tv.launcherx and com.google.android.tungsten.setupwraith
+# (voice, remote app buttons, saved Wi-Fi) and com.tcl.ttvs (firmware updates).
+com.tcl.tv.plus
+com.tcl.messagebox
+com.tcl.esticker
+com.tcl.hotelmenu
+com.tcl.exhibit
+com.tcl.tv.tclhome_passive
+com.tcl.dashboard
+com.tcl.partnercustomizer
+com.tcl.logkit
+com.tcl.ocean.instructions
+com.tcl.repairguide
+android.autoinstalls.config.google.gtvpai
+com.google.android.feedback
+com.android.tv.feedbackconsent
+com.android.adservices.api
+com.android.ondevicepersonalization.services
+com.android.federatedcompute.services
