@@ -17,6 +17,14 @@ git -C $SRC cat-file -e $COMMIT 2>/dev/null || git -C $SRC fetch -q --depth 1 or
 git -C $SRC checkout -q -f $COMMIT
 git -C $SRC clean -fdq launcher/app/src
 git -C $SRC apply "$PWD/patches/server-panel.patch"
+# Open the menu at every power-on: after a long standby the TV wakes on its stock home screen
+python3 -I - $SRC/launcher/app/src/main/res/values/config.xml <<'P'
+import sys
+s = open(sys.argv[1], encoding="utf-8").read()
+old = '<bool name="power_on_home_always">false</bool>'
+assert s.count(old) == 1
+open(sys.argv[1], "w", encoding="utf-8").write(s.replace(old, old.replace("false", "true")))
+P
 
 if [ -f servers.conf ]; then
   python3 -I - servers.conf $SRC/launcher/app/src/main/res/values/config.xml <<'P'

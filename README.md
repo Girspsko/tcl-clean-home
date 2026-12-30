@@ -98,6 +98,7 @@ This enables every app in `debloat.txt`, including any that were already off bef
 ## Good to know
 
 - **Do not disable** `com.google.android.tungsten.setupwraith`. On many sets it owns the saved Wi-Fi network, and the TV drops off Wi-Fi without it.
+- The menu opens at every power-on, even if you were on HDMI or in an app before. Press any button in the first second to stay where you were.
 - Google's own home screen stays installed in the background and may flash for a moment at power-on. Disabling it breaks voice and some remote buttons on this model.
 - **Holding a volume button** may move only one step. Press once, then hold.
 - The stats service has no password. It is read-only and shows only load and disk space, but keep port 8799 inside your home network.
